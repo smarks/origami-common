@@ -1,4 +1,5 @@
 """origami_common's framework-level utilities, tested in isolation."""
+
 import json
 
 import pytest
@@ -29,7 +30,8 @@ def _anon_request(path="/"):
     return request
 
 
-def test_rate_limit_allows_under_limit_then_blocks():
+def test_rate_limit_allows_under_limit_then_blocks(wall_clock):
+    # At the start of a window, so all of it is left to wait (#3).
     calls = {"count": 0}
 
     @rate_limit("test", max_requests=2, window_seconds=60)
@@ -90,9 +92,16 @@ class _TtlCache:
         value = self._live_value(key)
         if value is None:
             raise ValueError(f"'{key}' is not present or has expired")
-        _old, expires_at = self._store[key]   # incr must NOT push the TTL forward
+        _old, expires_at = self._store[key]  # incr must NOT push the TTL forward
         self._store[key] = (value + delta, expires_at)
         return value + delta
+
+    def touch(self, key, timeout) -> bool:
+        value = self._live_value(key)
+        if value is None:
+            return False
+        self._store[key] = (value, self._clock.now + timeout)
+        return True
 
 
 def test_rate_limit_is_a_fixed_window_that_resets_not_a_rolling_one(monkeypatch):
@@ -102,20 +111,27 @@ def test_rate_limit_is_a_fixed_window_that_resets_not_a_rolling_one(monkeypatch)
     # on the first request expires on schedule and lets the count reset.
     clock = _FakeClock()
     fake_cache = _TtlCache(clock)
-    import origami_common.decorators as decorators
+    from origami_common import decorators
 
     monkeypatch.setattr(decorators, "cache", fake_cache)
+    # The window is read from the clock (#3); t=1000 starts a 10 s window.
+    monkeypatch.setattr(
+        decorators,
+        "time",
+        type("_Time", (), {"time": staticmethod(lambda: clock.now)}),
+        raising=False,
+    )
 
     @decorators.rate_limit("fixed", max_requests=3, window_seconds=10)
     def view(request):
         return JsonResponse({"ok": True})
 
     request = _anon_request()
-    assert view(request).status_code == 200   # t=0,  count 1
+    assert view(request).status_code == 200  # t=0,  count 1
     clock.advance(4)
-    assert view(request).status_code == 200   # t=4,  count 2
+    assert view(request).status_code == 200  # t=4,  count 2
     clock.advance(4)
-    assert view(request).status_code == 200   # t=8,  count 3 (at the cap)
+    assert view(request).status_code == 200  # t=8,  count 3 (at the cap)
     clock.advance(3)
     # t=11: the window opened at t=0 has elapsed. A fixed window resets, so this is
     # allowed; a rolling window would still hold count 3 and wrongly return 429.
@@ -173,3 +189,115 @@ def test_active_page_mixin_injects_context():
         pass
 
     assert "active_page" not in NoActive().get_context_data()
+
+
+# Issue #3: the windows a decorated view is held to, on the cache backends the
+# origami apps run. DatabaseCache has no incr() of its own: Django's base incr()
+# writes the count back with set() and the cache's default timeout, so a fixed
+# window that relies on incr() keeping add()'s expiry rolls forward there with
+# every request. These drive the decorator on a clock the test moves, for both a
+# backend whose incr() keeps the expiry and one whose incr() does not.
+
+CACHE_BACKENDS = {
+    "locmem": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
+    "database": {
+        "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+        "LOCATION": "origami_common_test_cache",
+    },
+}
+
+#: Whole seconds since the epoch, at the start of a 60-second window.
+WINDOW_START = 1_800_000_000
+
+
+class _WallClock:
+    """Whole seconds since the epoch that move only when a test says so."""
+
+    def __init__(self, now: int) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return float(self.now)
+
+    def advance(self, seconds: int) -> None:
+        self.now += seconds
+
+    def aware(self):
+        from datetime import UTC, datetime
+
+        return datetime.fromtimestamp(self.now, tz=UTC)
+
+
+@pytest.fixture(params=sorted(CACHE_BACKENDS))
+def wall_clock(request, settings, monkeypatch):
+    """A clock every time read the decorator and the cache make goes by, with
+    ``CACHES["default"]`` set to the backend the test is parametrized on."""
+    import time
+
+    import django.core.cache.backends.base as base_backend
+    import django.core.cache.backends.db as db_backend
+    import django.core.cache.backends.locmem as locmem_backend
+    from django.core.management import call_command
+
+    from origami_common import decorators
+
+    settings.CACHES = {"default": CACHE_BACKENDS[request.param]}
+    if request.param == "database":
+        request.getfixturevalue("db")
+        call_command("createcachetable", verbosity=0)
+    clock = _WallClock(WINDOW_START)
+
+    class _Time:
+        """``time`` with ``time()`` read from the clock."""
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def time(self) -> float:
+            return clock()
+
+    monkeypatch.setattr(base_backend, "time", _Time())
+    monkeypatch.setattr(locmem_backend, "time", _Time())
+    monkeypatch.setattr(db_backend, "tz_now", clock.aware)
+    # raising=False: a decorator that reads no clock of its own is still run.
+    monkeypatch.setattr(decorators, "time", _Time(), raising=False)
+    cache.clear()
+    yield clock
+    cache.clear()
+
+
+def test_steady_use_under_the_limit_is_never_refused(wall_clock):
+    @rate_limit("steady", max_requests=5, window_seconds=60)
+    def view(request):
+        return JsonResponse({"ok": True})
+
+    request = _anon_request()
+    # Four requests a window, one every 15 s, for five windows: under the limit
+    # in every window, four times it in all.
+    for request_number in range(1, 21):
+        assert view(request).status_code == 200, f"request {request_number}"
+        wall_clock.advance(15)
+
+
+def test_a_burst_is_refused_until_its_window_ends(wall_clock):
+    @rate_limit("burst", max_requests=5, window_seconds=60)
+    def view(request):
+        return JsonResponse({"ok": True})
+
+    request = _anon_request()
+    for _ in range(5):
+        assert view(request).status_code == 200
+    refused = view(request)
+    assert refused.status_code == 429
+    assert refused["Retry-After"] == "60"
+
+    # Retry-After counts down to the window's end, and a client that waits
+    # that long is served.
+    wall_clock.advance(59)
+    refused = view(request)
+    assert refused.status_code == 429
+    assert refused["Retry-After"] == "1"
+    assert json.loads(refused.content)["retry_after"] == 1
+
+    wall_clock.advance(1)
+    assert view(request).status_code == 200

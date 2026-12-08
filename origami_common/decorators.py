@@ -1,3 +1,4 @@
+import time
 from functools import wraps
 
 from django.core.cache import cache
@@ -26,27 +27,37 @@ def rate_limit(key_prefix: str, max_requests: int = 30, window_seconds: int = 60
             else:
                 identifier = f"ip_{request.META.get('REMOTE_ADDR', 'unknown')}"
 
-            cache_key = f"rate_limit:{key_prefix}:{identifier}"
-
-            # Anchor the window on the FIRST request of the window: add() seeds the
-            # counter at 0 with the window TTL only when the key is absent, and
-            # incr() bumps the count while leaving that original TTL untouched. So
-            # the window is a true fixed window that resets cleanly when it elapses
-            # -- not the rolling window the old cache.set(..., window_seconds) made
-            # by pushing a fresh TTL forward on every request, which never expired
-            # under steady traffic and over-throttled sub-limit callers (#311).
+            # Fixed windows aligned to the clock, each counted under a key of
+            # its own: the window's number is part of the key. A window's count
+            # then ends with its window, whatever the backend does to the key's
+            # expiry. The expiry only clears old keys away. It used to carry the
+            # window: the key was the same for every window, seeded by add()
+            # with the window as its timeout and bumped by incr() (#311).
+            # DatabaseCache and FileBasedCache have no incr() of their own, and
+            # Django's base incr() writes the count back with set() and the
+            # cache's default timeout, so on them every request moved the expiry
+            # out and the window rolled: steady use under the limit was refused,
+            # and a burst stayed refused long after Retry-After (#3).
+            now = int(time.time())
+            window_number, seconds_into_window = divmod(now, window_seconds)
+            cache_key = f"rate_limit:{key_prefix}:{identifier}:{window_number}"
             cache.add(cache_key, 0, window_seconds)
             current = cache.incr(cache_key)
+            # Base incr() leaves the cache's default timeout on the key, which
+            # may be shorter than the window (the count would restart inside
+            # it) or None (the key would never go); hold it to the window.
+            cache.touch(cache_key, window_seconds)
 
             if current > max_requests:
+                retry_after = window_seconds - seconds_into_window
                 response = JsonResponse(
                     {
                         "error": "Rate limit exceeded. Please try again later.",
-                        "retry_after": window_seconds,
+                        "retry_after": retry_after,
                     },
                     status=429,
                 )
-                response["Retry-After"] = str(window_seconds)
+                response["Retry-After"] = str(retry_after)
                 return response
 
             return view_func(request, *args, **kwargs)
