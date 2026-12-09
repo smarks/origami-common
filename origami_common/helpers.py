@@ -19,14 +19,19 @@ def _parse_json_body(request) -> tuple[dict, JsonResponse | None]:
     Returns ``(data, None)`` on success or ``({}, error_response)`` on failure —
     an empty dict rather than None on error, so callers (which always check the
     error first) get a non-Optional ``data`` for type-checking.
+
+    Every body ``json.loads`` cannot read is the same 400, not a 500 (#2):
+    malformed JSON (``JSONDecodeError``), bytes that are not UTF-8
+    (``UnicodeDecodeError``) and an integer past Python's digit limit all raise
+    ``ValueError``; nesting too deep for the parser raises ``RecursionError``.
     """
     try:
         data = json.loads(request.body)
-        if not isinstance(data, dict):
-            return {}, _json_error("Invalid JSON")
-        return data, None
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return {}, _json_error("Invalid JSON")
+    if not isinstance(data, dict):
+        return {}, _json_error("Invalid JSON")
+    return data, None
 
 
 def _require_field(data: dict, field_name: str, error_msg: str | None = None):

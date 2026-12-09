@@ -164,6 +164,24 @@ def test_parse_json_body_success_and_failure():
     assert error.status_code == 400
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"field": "\xff"}', id="invalid-utf-8"),
+        pytest.param(("[" * 100_000).encode(), id="nesting-too-deep"),
+        pytest.param(("1" * 5000).encode(), id="integer-past-the-digit-limit"),
+    ],
+)
+def test_parse_json_body_refuses_what_json_cannot_read(body):
+    # #2: each of these raised past the JSONDecodeError handler, a 500.
+    request = HttpRequest()
+    request._body = body
+    data, error = _parse_json_body(request)
+    assert data == {}
+    assert error.status_code == 400
+    assert json.loads(error.content) == {"error": "Invalid JSON"}
+
+
 def test_require_field():
     value, error = _require_field({"name": "x"}, "name")
     assert value == "x" and error is None
@@ -300,4 +318,51 @@ def test_a_burst_is_refused_until_its_window_ends(wall_clock):
     assert json.loads(refused.content)["retry_after"] == 1
 
     wall_clock.advance(1)
+    assert view(request).status_code == 200
+
+
+class _KeyGoneOnceCache:
+    """The test cache, except that the first ``incr()`` finds its key gone, as
+    when a cache past its MAX_ENTRIES culls it between ``add()`` and
+    ``incr()``: it deletes the key and raises as Django's backends do (#5)."""
+
+    def __init__(self) -> None:
+        self.incr_failures_left = 1
+
+    def __getattr__(self, name):
+        return getattr(cache, name)
+
+    def incr(self, key, delta: int = 1) -> int:
+        if self.incr_failures_left:
+            self.incr_failures_left -= 1
+            cache.delete(key)
+            raise ValueError(f"Key '{key}' not found")
+        return cache.incr(key, delta)
+
+
+def test_a_key_gone_before_incr_counts_the_request_as_the_first(
+    wall_clock, monkeypatch
+):
+    from origami_common import decorators
+
+    gone_once = _KeyGoneOnceCache()
+    monkeypatch.setattr(decorators, "cache", gone_once)
+
+    @decorators.rate_limit("culled", max_requests=2, window_seconds=60)
+    def view(request):
+        return JsonResponse({"ok": True})
+
+    request = _anon_request()
+    # Served, not a 500, and counted: the window is seeded again at 1.
+    assert view(request).status_code == 200
+    assert gone_once.incr_failures_left == 0
+    window_key = f"rate_limit:culled:ip_127.0.0.1:{WINDOW_START // 60}"
+    assert cache.get(window_key) == 1
+    # The count carries on from there, so the limit still holds.
+    assert view(request).status_code == 200
+    refused = view(request)
+    assert refused.status_code == 429
+    assert refused["Retry-After"] == "60"
+    # And the re-seeded key ends with its window.
+    wall_clock.advance(60)
     assert view(request).status_code == 200

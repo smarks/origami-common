@@ -42,7 +42,17 @@ def rate_limit(key_prefix: str, max_requests: int = 30, window_seconds: int = 60
             window_number, seconds_into_window = divmod(now, window_seconds)
             cache_key = f"rate_limit:{key_prefix}:{identifier}:{window_number}"
             cache.add(cache_key, 0, window_seconds)
-            current = cache.incr(cache_key)
+            try:
+                current = cache.incr(cache_key)
+            except ValueError:
+                # The key went between add() and incr(): a cache past its
+                # MAX_ENTRIES culled it while writing, another process cleared
+                # the cache, or it expired. incr() raises for a missing key,
+                # which was a 500 (#5). Seed the window again with this request
+                # and count on from 1. Under a race that undercounts by any
+                # requests seeded meanwhile, the same non-atomic count as #1.
+                cache.set(cache_key, 1, window_seconds)
+                current = 1
             # Base incr() leaves the cache's default timeout on the key, which
             # may be shorter than the window (the count would restart inside
             # it) or None (the key would never go); hold it to the window.
